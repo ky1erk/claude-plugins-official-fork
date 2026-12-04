@@ -782,6 +782,52 @@ function expandTilde(p: string): string {
   return p.startsWith('~/') ? join(homedir(), p.slice(2)) : p
 }
 
+// Replay guard: remember what was delivered (persisted, so it survives restarts).
+const DELIVERED_FILE = join(STATE_DIR, 'delivered.json')
+const MAX_INBOUND_AGE_MS = 48 * 3600 * 1000 // older than this is history, not a new message
+const DELIVERED_KEEP_MS = 7 * 24 * 3600 * 1000
+const DATE_SLOP_MS = 5000 // re-synced copies' dates drift by a fraction of a second
+let delivered: { k: string; t: number }[] = []
+try { delivered = JSON.parse(readFileSync(DELIVERED_FILE, 'utf8')) } catch {}
+// Rows already in chat.db at boot were either delivered by an earlier run or are
+// history; count recent ones as delivered so a re-sync copy of them is dropped.
+{
+  const sinceNs = (Date.now() - MAX_INBOUND_AGE_MS - APPLE_EPOCH_MS) * 1e6
+  const seed = db.query<Row, [number]>(`
+    SELECT m.ROWID AS rowid, m.guid, m.text, m.attributedBody, m.date, m.is_from_me,
+           m.cache_has_attachments, m.service, h.id AS handle_id, c.guid AS chat_guid, c.style AS chat_style
+    FROM message m
+    JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+    JOIN chat c ON c.ROWID = cmj.chat_id
+    LEFT JOIN handle h ON h.ROWID = m.handle_id
+    WHERE m.date > ? AND m.is_from_me = 0
+  `)
+  try {
+    for (const r of seed.all(sinceNs)) {
+      const k = `${r.chat_guid}\n${messageText(r) || '\x00att'}`
+      const t = appleDate(r.date).getTime()
+      if (!delivered.some(d => d.k === k && Math.abs(d.t - t) < DATE_SLOP_MS)) delivered.push({ k, t })
+    }
+  } catch (err) {
+    process.stderr.write(`imessage channel: couldn't seed replay guard: ${err}\n`)
+  }
+}
+
+function alreadyDelivered(chatGuid: string, text: string, sentMs: number): boolean {
+  const k = `${chatGuid}\n${text}`
+  if (delivered.some(d => d.k === k && Math.abs(d.t - sentMs) < DATE_SLOP_MS)) return true
+  const cutoff = Date.now() - DELIVERED_KEEP_MS
+  delivered = delivered.filter(d => d.t > cutoff)
+  delivered.push({ k, t: sentMs })
+  try {
+    mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 })
+    writeFileSync(DELIVERED_FILE, JSON.stringify(delivered), { mode: 0o600 })
+  } catch (err) {
+    process.stderr.write(`imessage channel: couldn't save ${DELIVERED_FILE}: ${err}\n`)
+  }
+  return false
+}
+
 function handleInbound(r: Row): void {
   if (!r.chat_guid) return
   if (!ALLOW_SMS && r.service !== 'iMessage') return
@@ -800,10 +846,22 @@ function handleInbound(r: Row): void {
   // as whitespace-only rows.
   if (!text.trim() && !hasAttachments) return
 
+  // Our own replies (they start with PREFIX) can come back as inbound rows,
+  // e.g. when Messages in iCloud re-syncs a self-chat. Never deliver them.
+  if (PREFIX && text.startsWith(PREFIX)) return
+
   // Never deliver our own sends. In self-chat the is_from_me=1 rows are empty
   // sent-receipts anyway — the content lands on the is_from_me=0 copy below.
   if (r.is_from_me) return
   if (!r.handle_id) return
+
+  // Messages in iCloud sometimes re-downloads recent history as brand-new rows
+  // (new ROWID and guid, original date), which the ROWID watermark can't tell
+  // apart from new mail. Drop very old rows, and anything already delivered
+  // (same chat + text within a few seconds of the same send date).
+  const sentMs = appleDate(r.date).getTime()
+  if (Date.now() - sentMs > MAX_INBOUND_AGE_MS) return
+  if (alreadyDelivered(r.chat_guid, text || '\x00att', sentMs)) return
   const sender = r.handle_id
 
   // Self-chat: in a DM to yourself, both your typed input and our osascript
